@@ -21,6 +21,7 @@ MODEL_NAME         = os.environ.get("MODEL_NAME",         "gpt-5-nano")
 ANALYSE_MODEL      = os.environ.get("ANALYSE_MODEL",      "gpt-4.1-mini")
 MINI_MODEL_NAME    = os.environ.get("MINI_MODEL_NAME",    "gpt-4.1-mini")
 COMPARISON_MODEL   = os.environ.get("COMPARISON_MODEL",   "gpt-4.1")
+RED_FLAG_MODEL     = os.environ.get("RED_FLAG_MODEL",     "gpt-4.1")
 OPENAI_API_KEY     = os.environ.get("OPENAI_API_KEY",     "")
 if not OPENAI_API_KEY:
     logger.error("OPENAI_API_KEY is not set in environment variables.")
@@ -36,6 +37,9 @@ _MAX_COMPLETION_TOKENS_MODELS = {
     "gpt-5-nano", "gpt-4.1-nano", "gpt-4.1-mini", "gpt-4o-mini",
     "o1", "o1-mini", "o3-mini", "o3",
 }
+
+# Reasoning model families (red flag scanner): no temperature, use reasoning_effort
+_REASONING_MODEL_PREFIXES = ("gpt-5", "o1", "o3", "o4")
 
 
 ANALYSE_MAX_OUT_TOKENS = 2048   # tighter cap for analyse map+synthesis — limits reasoning depth
@@ -506,23 +510,33 @@ async def _run_inference_json_gpt41(
     label:    str = "",
 ) -> tuple[str, int, int]:
     """
-    Single LLM call using gpt-4.1 (COMPARISON_MODEL) with response_format=json_object.
-    Used by the red flag scanner for maximum accuracy in a single pass.
+    Single LLM call with response_format=json_object, used by the red flag scanner.
+
+    Model: RED_FLAG_MODEL env var (default gpt-4.1). Independent of COMPARISON_MODEL,
+    so changing it does not affect document comparison.
+
+    Reasoning models (gpt-5*, o1/o3/o4*) get max_completion_tokens, no temperature,
+    and reasoning_effort from RED_FLAG_REASONING_EFFORT (default "low" — lower is faster).
+    All other models run at temperature 0 for consistent results.
     Returns (content, input_tokens, output_tokens).
     """
-    tag         = f"[{label}] " if label else ""
-    t0          = time.perf_counter()
-    model       = os.environ.get("COMPARISON_MODEL", COMPARISON_MODEL)
-    token_kwarg = "max_completion_tokens" if model in _MAX_COMPLETION_TOKENS_MODELS else "max_tokens"
+    tag          = f"[{label}] " if label else ""
+    t0           = time.perf_counter()
+    model        = os.environ.get("RED_FLAG_MODEL", RED_FLAG_MODEL)
+    is_reasoning = model.startswith(_REASONING_MODEL_PREFIXES)
 
     kwargs: dict = {
         "model":           model,
         "messages":        messages,
         "seed":            _messages_seed(messages),
-        token_kwarg:       16000,
         "response_format": {"type": "json_object"},
     }
-    if model not in _FIXED_TEMPERATURE_MODELS:
+    if is_reasoning:
+        # Reasoning tokens count toward this cap, so leave headroom above the JSON size.
+        kwargs["max_completion_tokens"] = 32000
+        kwargs["reasoning_effort"]      = os.environ.get("RED_FLAG_REASONING_EFFORT", "low")
+    else:
+        kwargs["max_tokens"]  = 16000
         kwargs["temperature"] = 0.0
 
     try:
